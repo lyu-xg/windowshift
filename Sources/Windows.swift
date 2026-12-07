@@ -1,10 +1,42 @@
 import AppKit
 import ApplicationServices
 
+struct ScreenInfo: Equatable {
+    let quartzFrame: CGRect
+    let quartzVisibleFrame: CGRect
+    let maxFPS: Int
+
+    static func current() -> [ScreenInfo] {
+        NSScreen.screens.map {
+            ScreenInfo(quartzFrame: $0.quartzFrame,
+                       quartzVisibleFrame: $0.quartzVisibleFrame,
+                       maxFPS: max(60, $0.maximumFramesPerSecond))
+        }
+    }
+
+    static func containing(_ point: CGPoint, in screens: [ScreenInfo]) -> ScreenInfo? {
+        screens.first {
+            let f = $0.quartzFrame
+            return point.x >= f.minX && point.x <= f.maxX && point.y >= f.minY && point.y <= f.maxY
+        }
+    }
+
+    static func best(for frame: CGRect, in screens: [ScreenInfo]) -> ScreenInfo? {
+        func overlap(_ screen: ScreenInfo) -> CGFloat {
+            let intersection = screen.quartzFrame.intersection(frame)
+            return intersection.isNull ? 0 : intersection.width * intersection.height
+        }
+        guard let best = screens.max(by: { overlap($0) < overlap($1) }), overlap(best) > 0 else {
+            return screens.first
+        }
+        return best
+    }
+}
+
 enum Windows {
     static let system: AXUIElement = {
         let element = AXUIElementCreateSystemWide()
-        _ = AXUIElementSetMessagingTimeout(element, 0.08)
+        _ = AXUIElementSetMessagingTimeout(element, 0.2)
         return element
     }()
 
@@ -20,56 +52,123 @@ enum Windows {
         return (value as! AXUIElement)
     }
 
-    static func at(_ point: CGPoint) -> AXUIElement? {
+    static func at(_ point: CGPoint) -> (window: AXUIElement, frame: CGRect)? {
+        // Prefer fast WindowServer hit-testing over AXUIElementCopyElementAtPosition,
+        // which can trigger expensive DOM/accessibility tree walks in Electron/Chromium apps
+        // and fails on apps that do not implement AX hit testing (e.g. WeChat).
+        if let visibleWindow = visibleWindows().first(where: { $0.frame.contains(point) }) {
+            let app = AXUIElementCreateApplication(visibleWindow.pid)
+            _ = AXUIElementSetMessagingTimeout(app, 0.2)
+            let bounds = visibleWindow.frame
+
+            func matches(_ window: AXUIElement) -> (AXUIElement, CGRect)? {
+                guard let frame = usableFrame(window), frame.contains(point) else { return nil }
+                guard abs(bounds.minX - frame.minX) <= 8 && abs(bounds.minY - frame.minY) <= 8
+                    && abs(bounds.width - frame.width) <= 8 && abs(bounds.height - frame.height) <= 8 else { return nil }
+                return (window, frame)
+            }
+
+            for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+                if let candidate = element(app, attr), let matched = matches(candidate) {
+                    return matched
+                }
+            }
+            let reportedWindows: [AXUIElement] = attribute(app, kAXWindowsAttribute) ?? []
+            for candidate in reportedWindows {
+                if let matched = matches(candidate) {
+                    return matched
+                }
+            }
+        }
+
         var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-              let hit else { return nil }
-        let role: String? = attribute(hit, kAXRoleAttribute)
-        if role == kAXWindowRole { return hit }
-        return element(hit, kAXWindowAttribute)
+        if AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+           let hit, let window = enclosingWindow(hit), let frame = usableFrame(window), frame.contains(point) {
+            return (window, frame)
+        }
+        return nil
     }
 
     static func focused() -> AXUIElement? {
         guard let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
-        let element = AXUIElementCreateApplication(app.processIdentifier)
-        return self.element(element, kAXFocusedWindowAttribute) ?? self.element(element, kAXMainWindowAttribute)
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        _ = AXUIElementSetMessagingTimeout(application, 0.2)
+        if let focused = element(application, kAXFocusedWindowAttribute), isUsable(focused) { return focused }
+        if let focused = element(application, kAXFocusedUIElementAttribute),
+           let window = enclosingWindow(focused), isUsable(window) { return window }
+        if let main = element(application, kAXMainWindowAttribute), isUsable(main) { return main }
+        let windows: [AXUIElement] = attribute(application, kAXWindowsAttribute) ?? []
+        return windows.first(where: { isUsable($0) })
     }
 
-    static func prepare(_ window: AXUIElement, resizing: Bool) -> Bool {
+    private static func enclosingWindow(_ hit: AXUIElement) -> AXUIElement? {
+        if (attribute(hit, kAXRoleAttribute) as String?) == kAXWindowRole { return hit }
+        if let window = element(hit, kAXWindowAttribute) { return window }
+        if let top = element(hit, kAXTopLevelUIElementAttribute),
+           (attribute(top, kAXRoleAttribute) as String?) == kAXWindowRole { return top }
+        var child = hit
+        for _ in 0..<12 {
+            guard let parent = element(child, kAXParentAttribute), !CFEqual(child, parent) else { break }
+            let role: String? = attribute(parent, kAXRoleAttribute)
+            if role == kAXWindowRole { return parent }
+            if role == kAXApplicationRole { break }
+            child = parent
+        }
+        return nil
+    }
+
+    private static func isUsable(_ window: AXUIElement) -> Bool {
+        usableFrame(window) != nil
+    }
+
+    private static func usableFrame(_ window: AXUIElement) -> CGRect? {
+        let minimized: Bool? = attribute(window, kAXMinimizedAttribute)
+        guard minimized != true, let bounds = frame(window), !bounds.isEmpty else { return nil }
+        return bounds
+    }
+
+    static func prepare(_ window: AXUIElement, resizing: Bool, moving: Bool = true) -> Bool {
         var pid: pid_t = 0
         guard AXUIElementGetPid(window, &pid) == .success,
               pid != ProcessInfo.processInfo.processIdentifier else { return false }
-        _ = AXUIElementSetMessagingTimeout(window, 0.08)
-        if let role: String = attribute(window, kAXRoleAttribute), role != kAXWindowRole { return false }
-        if let subrole: String = attribute(window, kAXSubroleAttribute), subrole != kAXStandardWindowSubrole { return false }
+        _ = AXUIElementSetMessagingTimeout(window, 0.2)
         let fullscreen: Bool? = attribute(window, "AXFullScreen")
-        return fullscreen != true && writable(window, kAXPositionAttribute)
+        return fullscreen != true && (!moving || writable(window, kAXPositionAttribute))
             && (!resizing || writable(window, kAXSizeAttribute))
     }
 
     static func writable(_ window: AXUIElement, _ name: String) -> Bool {
         var writable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(window, name as CFString, &writable) == .success
-            && writable.boolValue
+        let result = AXUIElementIsAttributeSettable(window, name as CFString, &writable)
+        // Some apps accept writes even when they cannot answer the settable query.
+        return result == .success ? writable.boolValue : result == .cannotComplete || result == .notImplemented
     }
 
     static func nearbyFrames(excluding window: AXUIElement, frame: CGRect) -> [CGRect] {
         var pid: pid_t = 0
         AXUIElementGetPid(window, &pid)
+        return visibleWindows().compactMap { candidate in
+            let bounds = candidate.frame
+            guard candidate.pid != pid || !bounds.insetBy(dx: -2, dy: -2).contains(frame)
+                || !frame.insetBy(dx: -2, dy: -2).contains(bounds) else { return nil }
+            return bounds
+        }
+    }
+
+    private static func visibleWindows() -> [(pid: pid_t, frame: CGRect)] {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         return windows.compactMap { info in
             guard info[kCGWindowLayer as String] as? Int == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pid != ProcessInfo.processInfo.processIdentifier,
                   let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
                   let x = bounds["X"], let y = bounds["Y"],
                   let width = bounds["Width"], let height = bounds["Height"],
                   width >= 64, height >= 48 else { return nil }
-            let candidate = CGRect(x: x, y: y, width: width, height: height)
-            let owner = info[kCGWindowOwnerPID as String] as? pid_t
-            guard owner != pid || !candidate.insetBy(dx: -2, dy: -2).contains(frame)
-                || !frame.insetBy(dx: -2, dy: -2).contains(candidate) else { return nil }
-            return candidate
+            return (pid, CGRect(x: x, y: y, width: width, height: height))
         }
     }
 
@@ -79,6 +178,13 @@ enum Windows {
             NSRunningApplication(processIdentifier: pid)?.activate()
         }
         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    }
+
+    static func size(_ window: AXUIElement) -> CGSize? {
+        guard let s = axValue(window, kAXSizeAttribute) else { return nil }
+        var size = CGSize.zero
+        guard AXValueGetValue(s, .cgSize, &size) else { return nil }
+        return size
     }
 
     static func frame(_ window: AXUIElement) -> CGRect? {
@@ -131,15 +237,15 @@ enum Windows {
         body()
     }
 
-    static func apply(_ frame: CGRect, to window: AXUIElement, within bounds: CGRect? = nil) {
+    static func apply(_ frame: CGRect, to window: AXUIElement, within bounds: CGRect? = nil, layout: Layout? = nil) {
         _ = AXUIElementSetMessagingTimeout(window, 0.5)
-        defer { _ = AXUIElementSetMessagingTimeout(window, 0.08) }
+        defer { _ = AXUIElementSetMessagingTimeout(window, 0.2) }
         withEnhancedUISuspended(for: window) {
             resize(window, to: frame.size)
             move(window, to: frame.origin)
             resize(window, to: frame.size)
             if let actual = Self.frame(window) {
-                let desired = bounds.map { Layout.clamp(actual, target: frame, within: $0) } ?? frame.origin
+                let desired = bounds.map { Layout.clamp(actual, target: frame, within: $0, layout: layout) } ?? frame.origin
                 if abs(actual.minX - desired.x) >= 1 || abs(actual.minY - desired.y) >= 1 {
                     move(window, to: desired)
                 }

@@ -6,6 +6,7 @@ struct ConfigFile: Codable, Equatable {
     var moveChord: String?
     var resizeChord: String?
     var gapSize: Double?
+    var resizeStep: Double?
     var hideMenubarIcon: Bool?
     var edgeSnapping: Bool?
     var smartResize: Bool?
@@ -124,6 +125,20 @@ final class ConfigStore {
         }
     }
 
+    var resizeStep: CGFloat {
+        get {
+            let value = file?.resizeStep
+                ?? (defaults.object(forKey: "resizeStep") as? Double)
+                ?? Double(Layout.defaultResizeStep)
+            return CGFloat(min(500, max(8, value)))
+        }
+        set {
+            let clamped = Double(min(500, max(8, newValue)).rounded())
+            defaults.set(clamped, forKey: "resizeStep")
+            updateFile { $0.resizeStep = clamped }
+        }
+    }
+
     var ignoredApps: [String] {
         file?.ignoredApps ?? (defaults.stringArray(forKey: "ignoredApps") ?? [])
     }
@@ -201,6 +216,7 @@ final class ConfigStore {
             moveChord: moveChord.configName,
             resizeChord: resizeChord.configName,
             gapSize: Double(gapSize),
+            resizeStep: Double(resizeStep),
             hideMenubarIcon: hideMenubarIcon ? true : nil,
             edgeSnapping: edgeSnapping,
             smartResize: smartResize,
@@ -307,6 +323,9 @@ final class ConfigStore {
     private static func validate(_ config: ConfigFile) -> String? {
         if let gap = config.gapSize, (gap < 0 || gap > 100 || !gap.isFinite) {
             return "Invalid gapSize: \(gap)"
+        }
+        if let step = config.resizeStep, (step < 8 || step > 500 || !step.isFinite) {
+            return "Invalid resizeStep: \(step)"
         }
         if let move = config.moveChord, Chord.parse(move) == nil {
             return "Invalid moveChord: \(move)"

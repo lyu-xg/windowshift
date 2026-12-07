@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import QuartzCore
 
 enum Chord: String, CaseIterable {
     case controlCommand = "⌃⌘"
@@ -28,6 +29,36 @@ enum Chord: String, CaseIterable {
 final class Controller {
     private enum Mode { case move, resize }
 
+    private struct SettingsSnapshot {
+        var moveFlags: CGEventFlags
+        var resizeFlags: CGEventFlags
+        var smartResize: Bool
+        var focusWindow: Bool
+        var snapToNearbyWindows: Bool
+        var edgeSnapping: Bool
+        var gapSize: CGFloat
+        var resizeStep: CGFloat
+        var ignoredGestureApps: Set<String>
+
+        init(config: ConfigStore) {
+            self.moveFlags = config.moveChord.flags
+            self.resizeFlags = config.resizeChord.flags
+            self.smartResize = config.smartResize
+            self.focusWindow = config.focusWindow
+            self.snapToNearbyWindows = config.snapToNearbyWindows
+            self.edgeSnapping = config.edgeSnapping
+            self.gapSize = config.gapSize
+            self.resizeStep = config.resizeStep
+            self.ignoredGestureApps = Set(config.ignoredApps).union(config.ignoredGestureApps)
+        }
+    }
+
+    private struct InputEvent {
+        let type: CGEventType
+        let point: CGPoint
+        let modifiers: CGEventFlags
+    }
+
     private struct Gesture {
         let mode: Mode
         let window: AXUIElement
@@ -35,6 +66,8 @@ final class Controller {
         let start: CGPoint
         let frame: CGRect
         let neighbors: [CGRect]
+        var lastOrigin: CGPoint
+        var lastSize: CGSize
     }
 
     private struct Drag {
@@ -52,264 +85,553 @@ final class Controller {
     }
 
     private let config: ConfigStore
-    private var cachedMoveFlags: CGEventFlags = []
-    private var cachedResizeFlags: CGEventFlags = []
-    private var cachedEdgeSnapping = true
-    private var pendingLeftDown = false
+    private let stateLock = NSCondition()
+    private let workerQueue = DispatchQueue(label: "dev.windowshift.ax", qos: .userInteractive)
+    private let preview = SnapPreview()
+
+    // Protected by stateLock.
+    private var settings: SettingsSnapshot
+    private var screens: [ScreenInfo] = []
+    private var running = false
+    private var workerActive = false
+    private var modeIsActive = false
+    private var dragIsActive = false
+    private var discreteQueue: [InputEvent] = []
+    private var pendingPointer: InputEvent?
+    private var tap: CFMachPort?
+    private var tapRunLoop: CFRunLoop?
+    private var tapExited: DispatchSemaphore?
+
+    // Owned exclusively by workerQueue.
+    private var gesture: Gesture?
+    private var drag: Drag?
+    private var placements: [Placement] = []
+    private var mode: Mode?
+    private var anchor: CGPoint?
+    private var shownPreviewFrame: CGRect?
+    private var lastPointerTime: CFTimeInterval = 0
+
+    private var screenObserver: NSObjectProtocol?
 
     init(config: ConfigStore = .shared) {
         self.config = config
-        refreshCachedPreferences()
+        self.settings = SettingsSnapshot(config: config)
+        self.screens = ScreenInfo.current()
+        self.screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshScreens()
+        }
+    }
+
+    deinit {
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        stop()
     }
 
     func refreshCachedPreferences() {
-        cachedMoveFlags = config.moveChord.flags
-        cachedResizeFlags = config.resizeChord.flags
-        cachedEdgeSnapping = config.edgeSnapping
-        if !cachedEdgeSnapping { preview.hide() }
+        let next = SettingsSnapshot(config: config)
+        stateLock.lock()
+        settings = next
+        stateLock.unlock()
+        if !next.edgeSnapping {
+            workerQueue.async { [weak self] in self?.hidePreview() }
+        }
     }
 
     var moveChord: Chord {
         get { config.moveChord }
-        set { config.moveChord = newValue; cachedMoveFlags = newValue.flags }
+        set { config.moveChord = newValue; refreshCachedPreferences() }
     }
     var resizeChord: Chord {
         get { config.resizeChord }
-        set { config.resizeChord = newValue; cachedResizeFlags = newValue.flags }
+        set { config.resizeChord = newValue; refreshCachedPreferences() }
     }
     var smartResize: Bool {
         get { config.smartResize }
-        set { config.smartResize = newValue }
+        set { config.smartResize = newValue; refreshCachedPreferences() }
     }
     var focusWindow: Bool {
         get { config.focusWindow }
-        set { config.focusWindow = newValue }
+        set { config.focusWindow = newValue; refreshCachedPreferences() }
     }
     var snapToNearbyWindows: Bool {
         get { config.snapToNearbyWindows }
-        set { config.snapToNearbyWindows = newValue }
+        set { config.snapToNearbyWindows = newValue; refreshCachedPreferences() }
     }
     var edgeSnapping: Bool {
         get { config.edgeSnapping }
-        set { config.edgeSnapping = newValue; cachedEdgeSnapping = newValue; if !newValue { preview.hide() } }
+        set { config.edgeSnapping = newValue; refreshCachedPreferences() }
     }
-
     var gapSize: CGFloat {
         get { config.gapSize }
-        set { config.gapSize = newValue }
+        set { config.gapSize = newValue; refreshCachedPreferences() }
+    }
+    var resizeStep: CGFloat {
+        get { config.resizeStep }
+        set { config.resizeStep = newValue; refreshCachedPreferences() }
     }
 
     func hidePreviewIfDisabled() {
         refreshCachedPreferences()
     }
 
-    private func acceptsGesture(on window: AXUIElement) -> Bool {
+    var isRunning: Bool {
+        stateLock.lock()
+        let active = running
+        stateLock.unlock()
+        return active
+    }
+
+    private func refreshScreens() {
+        let updated = ScreenInfo.current()
+        stateLock.lock()
+        screens = updated
+        stateLock.unlock()
+    }
+
+    private func snapshot() -> (SettingsSnapshot, [ScreenInfo]) {
+        stateLock.lock()
+        let current = (settings, screens)
+        stateLock.unlock()
+        return current
+    }
+
+    private func setModeActive(_ active: Bool) {
+        stateLock.lock()
+        modeIsActive = active
+        stateLock.unlock()
+    }
+
+    private func setDragActive(_ active: Bool) {
+        stateLock.lock()
+        dragIsActive = active
+        stateLock.unlock()
+    }
+
+    private func acceptsGesture(on window: AXUIElement, ignored: Set<String>) -> Bool {
+        guard !ignored.isEmpty else { return true }
         var pid: pid_t = 0
         guard AXUIElementGetPid(window, &pid) == .success,
               let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return true }
-        return !config.ignoresGestures(for: bundleID)
+        return !ignored.contains(bundleID)
     }
-
-    private let preview = SnapPreview()
-    private var gesture: Gesture?
-    private var drag: Drag?
-    private var placements: [Placement] = []
-    private var mode: Mode?
-    private var anchor: CGPoint?
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private var pending: (CGEventType, CGPoint, CGEventFlags)?
-    private var updateScheduled = false
-    var isRunning: Bool { tap != nil }
 
     func start() -> Bool {
         if isRunning { return true }
-        let types: [CGEventType] = [.flagsChanged, .mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                                          options: .defaultTap, eventsOfInterest: mask,
-                                          callback: { _, type, event, info in
-            if let info {
-                let controller = Unmanaged<Controller>.fromOpaque(info).takeUnretainedValue()
-                controller.receive(type, at: event.location, flags: event.flags)
+        refreshScreens()
+        refreshCachedPreferences()
+
+        let ready = DispatchSemaphore(value: 0)
+        let exited = DispatchSemaphore(value: 0)
+        var started = false
+
+        stateLock.lock()
+        running = true
+        tapExited = exited
+        stateLock.unlock()
+
+        let thread = Thread { [self] in
+            defer { exited.signal() }
+            let types: [CGEventType] = [.flagsChanged, .mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
+            let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+            guard let createdTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, event, info in
+                    if let info {
+                        let controller = Unmanaged<Controller>.fromOpaque(info).takeUnretainedValue()
+                        controller.receive(type, event: event)
+                    }
+                    return Unmanaged.passUnretained(event)
+                },
+                userInfo: Unmanaged.passUnretained(self).toOpaque()
+            ), let createdSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, createdTap, 0) else {
+                ready.signal()
+                return
             }
-            return Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
-        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else { return false }
-        self.tap = tap
-        self.source = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+
+            let runLoop = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(runLoop, createdSource, .commonModes)
+
+            stateLock.lock()
+            let shouldRun = running
+            if shouldRun {
+                tap = createdTap
+                tapRunLoop = runLoop
+            }
+            stateLock.unlock()
+
+            if !shouldRun {
+                CFRunLoopRemoveSource(runLoop, createdSource, .commonModes)
+                CFMachPortInvalidate(createdTap)
+                ready.signal()
+                return
+            }
+
+            started = true
+            ready.signal()
+            CFRunLoopRun()
+
+            CFRunLoopRemoveSource(runLoop, createdSource, .commonModes)
+            CFMachPortInvalidate(createdTap)
+            stateLock.lock()
+            tap = nil
+            tapRunLoop = nil
+            stateLock.unlock()
+        }
+        thread.name = "dev.windowshift.event-tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+
+        ready.wait()
+        if !started {
+            stateLock.lock()
+            running = false
+            tapExited = nil
+            stateLock.unlock()
+            return false
+        }
         return true
     }
 
     func stop() {
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        source = nil
-        tap = nil
-        reset()
+        stateLock.lock()
+        let wasRunning = running
+        running = false
+        discreteQueue.removeAll()
+        pendingPointer = nil
+        modeIsActive = false
+        dragIsActive = false
+        let runLoop = tapRunLoop
+        let exited = tapExited
+        tapExited = nil
+        stateLock.broadcast()
+        stateLock.unlock()
+
+        if let runLoop { CFRunLoopStop(runLoop) }
+        if wasRunning, let exited {
+            _ = exited.wait(timeout: .now() + 1)
+        }
+        workerQueue.async { [weak self] in self?.resetWorker() }
     }
 
-    private func reset() {
-        Windows.restoreEnhancedUI(gesture?.enhancedUIApp)
-        pending = nil
-        pendingLeftDown = false
-        mode = nil
-        anchor = nil
-        gesture = nil
-        drag = nil
-        preview.hide()
-    }
-
-    private func receive(_ type: CGEventType, at point: CGPoint, flags: CGEventFlags) {
+    private func receive(_ type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            DispatchQueue.main.async { [weak self] in self?.reset() }
+            stateLock.lock()
+            let activeTap = tap
+            let active = running
+            stateLock.unlock()
+            if active, let activeTap {
+                CGEvent.tapEnable(tap: activeTap, enable: true)
+                // Re-sync modifier state in case a chord was released while disabled.
+                let syncedFlags = CGEventSource.flagsState(.combinedSessionState).intersection(Chord.modifiers)
+                let point = CGEvent(source: nil)?.location ?? event.location
+                enqueueDiscrete(InputEvent(type: .flagsChanged, point: point, modifiers: syncedFlags))
+            }
             return
         }
-        let modifiers = flags.intersection(Chord.modifiers)
-        switch type {
-        case .mouseMoved:
-            if mode == nil && modifiers != cachedMoveFlags && modifiers != cachedResizeFlags { return }
-        case .flagsChanged:
-            if mode == nil && drag == nil && modifiers != cachedMoveFlags && modifiers != cachedResizeFlags { return }
-        case .leftMouseDown:
-            if !cachedEdgeSnapping { return }
-            pendingLeftDown = true
-        case .leftMouseDragged:
-            if drag == nil && !pendingLeftDown { return }
-        case .leftMouseUp:
-            if drag == nil && !pendingLeftDown { return }
-        default:
-            return
-        }
-        DispatchQueue.main.async { [weak self] in self?.enqueue(type, at: point, modifiers: modifiers) }
-    }
 
-    private func enqueue(_ type: CGEventType, at point: CGPoint, modifiers: CGEventFlags) {
-        guard isRunning else { return }
+        let modifiers = event.flags.intersection(Chord.modifiers)
         switch type {
         case .mouseMoved, .leftMouseDragged:
-            if type == .leftMouseDragged, drag == nil { return }
-            if type == .mouseMoved, mode == nil, modifiers != moveChord.flags, modifiers != resizeChord.flags { return }
-            pending = (type, point, modifiers)
-            if !updateScheduled {
-                updateScheduled = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 90) { [weak self] in
-                    self?.updateScheduled = false
-                    self?.flush()
-                }
-            }
-        default:
-            flush()
-            handle(type, at: point, modifiers: modifiers)
-        }
-    }
-
-    private func flush() {
-        guard let (type, point, modifiers) = pending else { return }
-        pending = nil
-        handle(type, at: point, modifiers: modifiers)
-    }
-
-    private func handle(_ type: CGEventType, at point: CGPoint, modifiers: CGEventFlags) {
-        switch type {
+            enqueuePointer(InputEvent(type: type, point: event.location, modifiers: modifiers))
         case .flagsChanged:
-            updateMode(at: point, modifiers: modifiers)
-        case .mouseMoved:
-            updateMode(at: point, modifiers: modifiers)
-            updateGesture(at: point)
-        case .leftMouseDown:
-            reset()
-            guard edgeSnapping, let window = Windows.at(point), let frame = Windows.frame(window),
-                  frame.contains(point), point.y <= frame.minY + 64,
-                  Windows.prepare(window, resizing: true) else { return }
-            drag = Drag(window: window, frame: frame)
-        case .leftMouseDragged:
-            guard var drag else { return }
-            if !drag.moved {
-                guard let current = Windows.frame(drag.window), current.origin != drag.frame.origin,
-                      current.size == drag.frame.size else { return }
-                drag.moved = true
-                self.drag = drag
-            }
-            showSnap(at: point, for: drag.frame)
-        case .leftMouseUp:
-            if let drag, drag.moved { commitSnap(at: point, window: drag.window, original: drag.frame) }
-            reset()
+            stateLock.lock()
+            let interested = running && (modeIsActive || !discreteQueue.isEmpty
+                || modifiers == settings.moveFlags || modifiers == settings.resizeFlags)
+            stateLock.unlock()
+            guard interested else { return }
+            let point = CGEvent(source: nil)?.location ?? event.location
+            enqueueDiscrete(InputEvent(type: .flagsChanged, point: point, modifiers: modifiers))
+        case .leftMouseDown, .leftMouseUp:
+            stateLock.lock()
+            let interested = running && (dragIsActive || modeIsActive || settings.edgeSnapping || !discreteQueue.isEmpty)
+            stateLock.unlock()
+            guard interested else { return }
+            enqueueDiscrete(InputEvent(type: type, point: event.location, modifiers: modifiers))
         default:
             break
         }
     }
 
-    private func updateMode(at point: CGPoint, modifiers: CGEventFlags) {
-        guard drag == nil else { return }
-        let next: Mode? = modifiers == moveChord.flags ? .move : modifiers == resizeChord.flags ? .resize : nil
-        guard next != mode else { return }
-        let previousGesture = gesture
-        gesture = nil
-        defer { Windows.restoreEnhancedUI(previousGesture?.enhancedUIApp) }
-        if next == nil, let previousGesture, previousGesture.mode == .move {
-            commitSnap(at: point, window: previousGesture.window, original: previousGesture.frame)
+    private func enqueuePointer(_ event: InputEvent) {
+        var needKick = false
+        stateLock.lock()
+        guard running else {
+            stateLock.unlock()
+            return
         }
-        preview.hide()
-        mode = next
-        anchor = next == nil ? nil : point
+        if event.type == .leftMouseDragged, !dragIsActive, discreteQueue.isEmpty {
+            stateLock.unlock()
+            return
+        }
+        if event.type == .mouseMoved, !modeIsActive, discreteQueue.isEmpty,
+           event.modifiers != settings.moveFlags, event.modifiers != settings.resizeFlags {
+            stateLock.unlock()
+            return
+        }
+        pendingPointer = event
+        if !workerActive {
+            workerActive = true
+            needKick = true
+        }
+        stateLock.unlock()
+        if needKick {
+            workerQueue.async { [weak self] in self?.drainEvents() }
+        }
     }
 
-    private func updateGesture(at point: CGPoint) {
+    private func enqueueDiscrete(_ event: InputEvent) {
+        var needKick = false
+        stateLock.lock()
+        guard running else {
+            stateLock.unlock()
+            return
+        }
+        pendingPointer = nil
+        discreteQueue.append(event)
+        stateLock.signal()
+        if !workerActive {
+            workerActive = true
+            needKick = true
+        }
+        stateLock.unlock()
+        if needKick {
+            workerQueue.async { [weak self] in self?.drainEvents() }
+        }
+    }
+
+    private func frameIntervalLocked(at point: CGPoint) -> CFTimeInterval {
+        let fps = ScreenInfo.containing(point, in: screens)?.maxFPS ?? screens.first?.maxFPS ?? 60
+        // Cap at >=120Hz so 60Hz displays don't miss VSync and ProMotion/high-refresh displays stay native.
+        return 1.0 / Double(max(120, fps))
+    }
+
+    private func drainEvents() {
+        while true {
+            stateLock.lock()
+            if !running {
+                discreteQueue.removeAll()
+                pendingPointer = nil
+                workerActive = false
+                stateLock.unlock()
+                return
+            }
+            if !discreteQueue.isEmpty {
+                let event = discreteQueue.removeFirst()
+                let currentSettings = settings
+                let currentScreens = screens
+                stateLock.unlock()
+                handle(event, settings: currentSettings, screens: currentScreens)
+                continue
+            }
+            if let pointer = pendingPointer {
+                let interval = frameIntervalLocked(at: pointer.point)
+                let remaining = (lastPointerTime + interval) - CACurrentMediaTime()
+                if remaining > 0.0005 {
+                    _ = stateLock.wait(until: Date(timeIntervalSinceNow: remaining))
+                    stateLock.unlock()
+                    continue
+                }
+                pendingPointer = nil
+                let currentSettings = settings
+                let currentScreens = screens
+                stateLock.unlock()
+                lastPointerTime = CACurrentMediaTime()
+                handle(pointer, settings: currentSettings, screens: currentScreens)
+                continue
+            }
+            workerActive = false
+            stateLock.unlock()
+            return
+        }
+    }
+
+    private func endGesture() {
+        Windows.restoreEnhancedUI(gesture?.enhancedUIApp)
+        gesture = nil
+    }
+
+    private func resetWorker() {
+        endGesture()
+        mode = nil
+        anchor = nil
+        drag = nil
+        setModeActive(false)
+        setDragActive(false)
+        hidePreview()
+    }
+
+    private func handle(_ event: InputEvent, settings: SettingsSnapshot, screens: [ScreenInfo]) {
+        switch event.type {
+        case .flagsChanged:
+            updateMode(at: event.point, modifiers: event.modifiers, settings: settings, screens: screens)
+        case .mouseMoved:
+            updateMode(at: event.point, modifiers: event.modifiers, settings: settings, screens: screens)
+            updateGesture(at: event.point, settings: settings, screens: screens)
+        case .leftMouseDown:
+            resetWorker()
+            guard settings.edgeSnapping, let (window, frame) = Windows.at(event.point),
+                  frame.contains(event.point), event.point.y <= frame.minY + 64,
+                  Windows.prepare(window, resizing: true) else { return }
+            drag = Drag(window: window, frame: frame)
+            setDragActive(true)
+        case .leftMouseDragged:
+            guard var activeDrag = drag else { return }
+            if !activeDrag.moved {
+                guard let current = Windows.frame(activeDrag.window), current.origin != activeDrag.frame.origin,
+                      current.size == activeDrag.frame.size else { return }
+                activeDrag.moved = true
+                drag = activeDrag
+            }
+            showSnap(at: event.point, for: activeDrag.frame, settings: settings, screens: screens)
+        case .leftMouseUp:
+            if let activeDrag = drag, activeDrag.moved {
+                commitSnap(at: event.point, window: activeDrag.window, original: activeDrag.frame,
+                           settings: settings, screens: screens)
+            }
+            resetWorker()
+        default:
+            break
+        }
+    }
+
+    private func updateMode(at point: CGPoint, modifiers: CGEventFlags,
+                            settings: SettingsSnapshot, screens: [ScreenInfo]) {
+        guard drag == nil else { return }
+        let next: Mode? = modifiers == settings.moveFlags ? .move : modifiers == settings.resizeFlags ? .resize : nil
+        guard next != mode else { return }
+        if next == nil, var active = gesture {
+            if active.mode == .move, snapTarget(point, settings: settings, screens: screens) != nil {
+                endGesture()
+                commitSnap(at: point, window: active.window, original: active.frame,
+                           settings: settings, screens: screens)
+            } else {
+                applyGesture(&active, at: point, settings: settings, screens: screens, showPreview: false)
+                gesture = active
+                endGesture()
+            }
+        } else {
+            endGesture()
+        }
+        hidePreview()
+        mode = next
+        anchor = next == nil ? nil : point
+        setModeActive(next != nil)
+    }
+
+    private func updateGesture(at point: CGPoint, settings: SettingsSnapshot, screens: [ScreenInfo]) {
         guard let mode, let start = anchor else { return }
         if gesture == nil {
             guard hypot(point.x - start.x, point.y - start.y) >= 2 else { return }
             let target = Windows.at(start) ?? Windows.at(point)
             // Disarm until the chord changes if there is no eligible window at gesture start.
-            guard let window = target, acceptsGesture(on: window), Windows.prepare(window, resizing: mode == .resize),
-                  let frame = Windows.frame(window) else { anchor = nil; return }
-            if focusWindow { Windows.focus(window) }
-            let neighbors = mode == .move && snapToNearbyWindows ? Windows.nearbyFrames(excluding: window, frame: frame) : []
+            guard let (window, frame) = target,
+                  acceptsGesture(on: window, ignored: settings.ignoredGestureApps),
+                  Windows.prepare(window, resizing: mode == .resize, moving: mode == .move || settings.smartResize) else {
+                anchor = nil
+                return
+            }
+            if settings.focusWindow { Windows.focus(window) }
+            let neighbors = mode == .move && settings.snapToNearbyWindows
+                ? Windows.nearbyFrames(excluding: window, frame: frame) : []
             let enhancedUIApp = Windows.suspendEnhancedUI(for: window)
-            gesture = Gesture(mode: mode, window: window, enhancedUIApp: enhancedUIApp, start: start, frame: frame, neighbors: neighbors)
+            gesture = Gesture(mode: mode, window: window, enhancedUIApp: enhancedUIApp, start: start,
+                              frame: frame, neighbors: neighbors, lastOrigin: frame.origin, lastSize: frame.size)
         }
-        guard let gesture else { return }
+        guard var active = gesture else { return }
+        applyGesture(&active, at: point, settings: settings, screens: screens, showPreview: true)
+        gesture = active
+    }
+
+    private func applyGesture(_ gesture: inout Gesture, at point: CGPoint,
+                              settings: SettingsSnapshot, screens: [ScreenInfo], showPreview: Bool) {
         let delta = CGPoint(x: point.x - gesture.start.x, y: point.y - gesture.start.y)
-        switch mode {
+        switch gesture.mode {
         case .move:
             let frame = gesture.frame.offsetBy(dx: delta.x, dy: delta.y)
-            let origin = Layout.align(frame, to: gesture.neighbors)
-            Windows.move(gesture.window, to: origin)
-            showSnap(at: point, for: gesture.frame)
+            let rawOrigin = Layout.align(frame, to: gesture.neighbors)
+            let origin = CGPoint(x: rawOrigin.x.rounded(), y: rawOrigin.y.rounded())
+            if origin != gesture.lastOrigin {
+                Windows.move(gesture.window, to: origin)
+                gesture.lastOrigin = origin
+            }
+            if showPreview {
+                showSnap(at: point, for: gesture.frame, settings: settings, screens: screens)
+            }
         case .resize:
-            let proposed = Layout.resize(gesture.frame, from: gesture.start, by: delta, smart: smartResize)
-            guard Windows.resize(gesture.window, to: proposed.size), smartResize,
+            let proposed = Layout.resize(gesture.frame, from: gesture.start, by: delta, smart: settings.smartResize)
+            let targetSize = CGSize(width: proposed.width.rounded(), height: proposed.height.rounded())
+            guard targetSize != gesture.lastSize else { return }
+            guard Windows.resize(gesture.window, to: targetSize) else { return }
+            gesture.lastSize = targetSize
+            guard settings.smartResize,
                   gesture.start.x < gesture.frame.midX || gesture.start.y < gesture.frame.midY,
-                  let actual = Windows.frame(gesture.window) else { return }
-            let x = gesture.start.x < gesture.frame.midX ? gesture.frame.maxX - actual.width : gesture.frame.minX
-            let y = gesture.start.y < gesture.frame.midY ? gesture.frame.maxY - actual.height : gesture.frame.minY
-            Windows.move(gesture.window, to: CGPoint(x: x, y: y))
+                  let actual = Windows.size(gesture.window) else { return }
+            let x = (gesture.start.x < gesture.frame.midX
+                ? gesture.frame.maxX - actual.width : gesture.frame.minX).rounded()
+            let y = (gesture.start.y < gesture.frame.midY
+                ? gesture.frame.maxY - actual.height : gesture.frame.minY).rounded()
+            let origin = CGPoint(x: x, y: y)
+            if origin != gesture.lastOrigin {
+                Windows.move(gesture.window, to: origin)
+                gesture.lastOrigin = origin
+            }
         }
     }
 
-    private func snapTarget(_ point: CGPoint) -> (Layout, NSScreen)? {
-        guard edgeSnapping, let screen = NSScreen.containing(point),
+    private func snapTarget(_ point: CGPoint, settings: SettingsSnapshot,
+                            screens: [ScreenInfo]) -> (Layout, ScreenInfo)? {
+        guard settings.edgeSnapping, let screen = ScreenInfo.containing(point, in: screens),
               let layout = Layout.snap(at: point, in: screen.quartzFrame) else { return nil }
         return (layout, screen)
     }
 
-    private func showSnap(at point: CGPoint, for original: CGRect) {
-        guard let (layout, screen) = snapTarget(point) else { preview.hide(); return }
-        preview.show(layout.frame(in: screen.quartzVisibleFrame, window: original, gap: gapSize))
+    private func showSnap(at point: CGPoint, for original: CGRect,
+                          settings: SettingsSnapshot, screens: [ScreenInfo]) {
+        guard let (layout, screen) = snapTarget(point, settings: settings, screens: screens) else {
+            hidePreview()
+            return
+        }
+        let targetFrame = layout.frame(in: screen.quartzVisibleFrame, window: original, gap: settings.gapSize)
+        guard shownPreviewFrame != targetFrame else { return }
+        shownPreviewFrame = targetFrame
+        DispatchQueue.main.async { [weak self] in self?.preview.show(targetFrame) }
     }
 
-    private func commitSnap(at point: CGPoint, window: AXUIElement, original: CGRect) {
-        guard let (layout, screen) = snapTarget(point), Windows.prepare(window, resizing: true) else { return }
+    private func hidePreview() {
+        guard shownPreviewFrame != nil else { return }
+        shownPreviewFrame = nil
+        DispatchQueue.main.async { [weak self] in self?.preview.hide() }
+    }
+
+    private func commitSnap(at point: CGPoint, window: AXUIElement, original: CGRect,
+                            settings: SettingsSnapshot, screens: [ScreenInfo]) {
+        guard let (layout, screen) = snapTarget(point, settings: settings, screens: screens),
+              Windows.prepare(window, resizing: true) else { return }
         let visible = screen.quartzVisibleFrame
-        place(layout, window: window, target: layout.frame(in: visible, window: original, gap: gapSize),
+        place(layout, window: window,
+              target: layout.frame(in: visible, window: original, gap: settings.gapSize),
               bounds: visible, previous: original, cycle: 0)
     }
 
     func perform(_ layout: Layout, on window: AXUIElement? = nil) {
+        refreshScreens()
+        workerQueue.async { [weak self] in
+            self?.performOnWorker(layout, on: window)
+        }
+    }
+
+    private func performOnWorker(_ layout: Layout, on window: AXUIElement?) {
+        let (currentSettings, screens) = snapshot()
         let target = window ?? Windows.focused()
-        guard let target, let current = Windows.frame(target), let screen = NSScreen.best(for: current) else { return }
+        guard let target, let current = Windows.frame(target),
+              let screen = ScreenInfo.best(for: current, in: screens) else { return }
         let resizing = layout != .center
         guard Windows.prepare(target, resizing: resizing) else { return }
         let history = placements.first { CFEqual($0.window, target) }
@@ -319,9 +641,9 @@ final class Controller {
             placements.removeAll { CFEqual($0.window, target) }
             return
         }
-        let screens = NSScreen.screens
         if layout == .nextDisplay || layout == .previousDisplay {
-            guard screens.count > 1, let index = screens.firstIndex(of: screen) else { return }
+            guard screens.count > 1,
+                  let index = screens.firstIndex(where: { $0.quartzFrame == screen.quartzFrame }) else { return }
             let step = layout == .nextDisplay ? 1 : -1
             let destination = screens[(index + step + screens.count) % screens.count].quartzVisibleFrame
             let source = screen.quartzVisibleFrame
@@ -340,7 +662,8 @@ final class Controller {
             cycle = (history.cycle + 1) % 3
         }
         let visible = screen.quartzVisibleFrame
-        let frame = layout.frame(in: visible, window: current, cycle: cycle, gap: gapSize)
+        let frame = layout.frame(in: visible, window: current, cycle: cycle,
+                                 gap: currentSettings.gapSize, resizeStep: currentSettings.resizeStep)
         place(layout, window: target, target: frame, bounds: visible, previous: current, cycle: cycle)
     }
 
@@ -350,7 +673,7 @@ final class Controller {
         if layout == .center {
             Windows.withEnhancedUISuspended(for: window) { Windows.move(window, to: target.origin) }
         } else {
-            Windows.apply(target, to: window, within: bounds)
+            Windows.apply(target, to: window, within: bounds, layout: layout)
         }
         guard let applied = Windows.frame(window) else { return }
         placements.removeAll { CFEqual($0.window, window) }

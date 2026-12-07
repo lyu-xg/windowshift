@@ -157,4 +157,33 @@ final class WindowShiftTests: XCTestCase {
         XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeSymbolicLink)
         XCTAssertEqual(store.shortcutBinding(for: .maximize)?.key, UInt32(kVK_ANSI_M))
     }
+
+    func testLargerSmallerResizeStepAndCenteredClamping() {
+        let screen = CGRect(x: 0, y: 25, width: 1512, height: 957)
+        let window = CGRect(x: 200, y: 200, width: 600, height: 400)
+
+        let larger = Layout.larger.frame(in: screen, window: window)
+        XCTAssertEqual(larger, CGRect(x: 185, y: 185, width: 630, height: 430))
+
+        let smaller = Layout.smaller.frame(in: screen, window: window)
+        XCTAssertEqual(smaller, CGRect(x: 215, y: 215, width: 570, height: 370))
+
+        let custom = Layout.larger.frame(in: screen, window: window, resizeStep: 50)
+        XCTAssertEqual(custom, CGRect(x: 175, y: 175, width: 650, height: 450))
+
+        // If the app clamps width at 600 while shrinking, centered clamping avoids horizontal drift.
+        let clampedOrigin = Layout.clamp(CGRect(x: 215, y: 215, width: 600, height: 370),
+                                         target: smaller, within: screen, layout: .smaller)
+        XCTAssertEqual(clampedOrigin, CGPoint(x: 200, y: 215))
+    }
+
+    func testScreenInfoMatching() {
+        let primary = ScreenInfo(quartzFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                                 quartzVisibleFrame: CGRect(x: 0, y: 25, width: 1512, height: 957), maxFPS: 120)
+        let external = ScreenInfo(quartzFrame: CGRect(x: 1512, y: 0, width: 1920, height: 1080),
+                                  quartzVisibleFrame: CGRect(x: 1512, y: 25, width: 1920, height: 1055), maxFPS: 60)
+        XCTAssertEqual(ScreenInfo.containing(CGPoint(x: 100, y: 100), in: [primary, external])?.maxFPS, 120)
+        XCTAssertEqual(ScreenInfo.containing(CGPoint(x: 1600, y: 100), in: [primary, external])?.maxFPS, 60)
+        XCTAssertEqual(ScreenInfo.best(for: CGRect(x: 1600, y: 100, width: 400, height: 300), in: [primary, external])?.maxFPS, 60)
+    }
 }

@@ -11,7 +11,10 @@ enum Layout: String, CaseIterable {
     case maximize = "Maximize", center = "Center", restore = "Restore"
     case nextDisplay = "Next display", previousDisplay = "Previous display"
 
-    func frame(in screen: CGRect, window: CGRect, cycle: Int = 0, gap: CGFloat = 0) -> CGRect {
+    static let defaultResizeStep: CGFloat = 30
+
+    func frame(in screen: CGRect, window: CGRect, cycle: Int = 0, gap: CGFloat = 0,
+               resizeStep: CGFloat = defaultResizeStep) -> CGRect {
         let g = max(0, gap)
         let fraction: CGFloat = [0.5, 1.0 / 3, 2.0 / 3][cycle % 3]
         func region(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
@@ -55,22 +58,23 @@ enum Layout: String, CaseIterable {
             let bottom = (screen.maxY - dy).rounded()
             return CGRect(x: left, y: top, width: max(64, right - left), height: max(48, bottom - top))
         case .larger, .smaller:
-            let step: CGFloat = self == .larger ? 0.1 : -0.1
+            let step = max(8, resizeStep)
+            let delta: CGFloat = self == .larger ? step : -step
             let maxWidth = max(64, screen.width - 2 * g)
             let maxHeight = max(48, screen.height - 2 * g)
-            let width = min(maxWidth, max(64, window.width + step * screen.width))
-            let height = min(maxHeight, max(48, window.height + step * screen.height))
-            return CGRect(x: min(max(window.midX - width / 2, screen.minX + g), max(screen.minX + g, screen.maxX - g - width)),
-                          y: min(max(window.midY - height / 2, screen.minY + g), max(screen.minY + g, screen.maxY - g - height)),
-                          width: width, height: height)
+            let width = min(maxWidth, max(64, (window.width + delta).rounded()))
+            let height = min(maxHeight, max(48, (window.height + delta).rounded()))
+            let x = min(max((window.midX - width / 2).rounded(), screen.minX + g), max(screen.minX + g, screen.maxX - g - width))
+            let y = min(max((window.midY - height / 2).rounded(), screen.minY + g), max(screen.minY + g, screen.maxY - g - height))
+            return CGRect(x: x, y: y, width: width, height: height)
         case .maximize: return region(0, 0, 1, 1)
         case .restore, .nextDisplay, .previousDisplay: return window
         }
     }
 
-    static func clamp(_ actual: CGRect, target: CGRect, within bounds: CGRect) -> CGPoint {
-        var x = target.minX
-        var y = target.minY
+    static func clamp(_ actual: CGRect, target: CGRect, within bounds: CGRect, layout: Layout? = nil) -> CGPoint {
+        var x = layout == .larger || layout == .smaller ? target.midX - actual.width / 2 : target.minX
+        var y = layout == .larger || layout == .smaller ? target.midY - actual.height / 2 : target.minY
         if actual.width > target.width {
             x = min(x, bounds.maxX - actual.width)
         }
