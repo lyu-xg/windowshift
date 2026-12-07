@@ -207,7 +207,7 @@ final class SettingsWindowController: NSWindowController {
 
         let openButton = NSButton(title: "Open config.json…", target: self, action: #selector(openConfig))
         openButton.bezelStyle = .rounded
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.2"
         let versionLabel = NSTextField(labelWithString: "WindowShift \(version)")
         versionLabel.textColor = .secondaryLabelColor
         versionLabel.font = .systemFont(ofSize: 11)
