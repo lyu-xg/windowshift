@@ -1,6 +1,6 @@
 cask "windowshift" do
   version "0.2.2"
-  sha256 "7f4e9395ba73ab0354a1543fb08340603b8c44f7d95bf9367d6b7dbd217d9f70"
+  sha256 "a220d5caf7104cd2367b7ce77ace1005d80e0091568961e674fdd84c83468c88"
 
   url "https://github.com/lyu-xg/windowshift/releases/download/v#{version}/WindowShift-v#{version}-universal.zip"
   name "WindowShift"
