@@ -109,7 +109,7 @@ final class Controller {
     private var mode: Mode?
     private var anchor: CGPoint?
     private var shownPreviewFrame: CGRect?
-    private var lastPointerTime: CFTimeInterval = 0
+    private var nextPointerTime: CFTimeInterval = 0
 
     private var screenObserver: NSObjectProtocol?
 
@@ -412,6 +412,24 @@ final class Controller {
         return 1.0 / Double(max(120, fps))
     }
 
+    static func nextDeadline(start: CFTimeInterval, end: CFTimeInterval,
+                             baseInterval: CFTimeInterval, isResize: Bool) -> CFTimeInterval {
+        let elapsed = max(0, end - start)
+        let regular = start + baseInterval
+        // Fast native apps (< 4ms per AX IPC) stay at full native display cadence.
+        guard elapsed > 0.004 else { return regular }
+        // Slow apps (e.g. Gecko/Firefox/Zen or heavy Electron) need a brief post-IPC
+        // breathing gap so their main RunLoop and GPU compositor can flush frames instead
+        // of getting starved by back-to-back synchronous Mach AX RPCs.
+        let cooldown: CFTimeInterval
+        if isResize {
+            cooldown = min(0.045, max(0.012, elapsed * 0.75))
+        } else {
+            cooldown = min(0.024, max(0.006, elapsed * 0.5))
+        }
+        return max(regular, end + cooldown)
+    }
+
     private func drainEvents() {
         while true {
             stateLock.lock()
@@ -432,7 +450,7 @@ final class Controller {
             }
             if let pointer = pendingPointer {
                 let interval = frameIntervalLocked(at: pointer.point)
-                let remaining = (lastPointerTime + interval) - CACurrentMediaTime()
+                let remaining = nextPointerTime - CACurrentMediaTime()
                 if remaining > 0.0005 {
                     _ = stateLock.wait(until: Date(timeIntervalSinceNow: remaining))
                     stateLock.unlock()
@@ -442,8 +460,15 @@ final class Controller {
                 let currentSettings = settings
                 let currentScreens = screens
                 stateLock.unlock()
-                lastPointerTime = CACurrentMediaTime()
+                let start = CACurrentMediaTime()
                 handle(pointer, settings: currentSettings, screens: currentScreens)
+                let end = CACurrentMediaTime()
+                nextPointerTime = Self.nextDeadline(
+                    start: start,
+                    end: end,
+                    baseInterval: interval,
+                    isResize: mode == .resize
+                )
                 continue
             }
             workerActive = false
@@ -462,6 +487,7 @@ final class Controller {
         mode = nil
         anchor = nil
         drag = nil
+        nextPointerTime = 0
         setModeActive(false)
         setDragActive(false)
         hidePreview()
@@ -476,7 +502,7 @@ final class Controller {
             updateGesture(at: event.point, settings: settings, screens: screens)
         case .leftMouseDown:
             resetWorker()
-            guard settings.edgeSnapping, let (window, frame) = Windows.at(event.point),
+            guard settings.edgeSnapping, let (window, frame) = Windows.at(event.point, maxTitlebarHeight: 64),
                   frame.contains(event.point), event.point.y <= frame.minY + 64,
                   Windows.prepare(window, resizing: true) else { return }
             drag = Drag(window: window, frame: frame)

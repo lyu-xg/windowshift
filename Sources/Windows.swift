@@ -52,39 +52,61 @@ enum Windows {
         return (value as! AXUIElement)
     }
 
-    static func at(_ point: CGPoint) -> (window: AXUIElement, frame: CGRect)? {
+    static func at(_ point: CGPoint, maxTitlebarHeight: CGFloat? = nil) -> (window: AXUIElement, frame: CGRect)? {
         // Prefer fast WindowServer hit-testing over AXUIElementCopyElementAtPosition,
-        // which can trigger expensive DOM/accessibility tree walks in Electron/Chromium apps
+        // which can trigger expensive DOM/accessibility tree walks in Electron/Chromium/Gecko apps
         // and fails on apps that do not implement AX hit testing (e.g. WeChat).
         if let visibleWindow = visibleWindows().first(where: { $0.frame.contains(point) }) {
+            let bounds = visibleWindow.frame
+            if let maxTitlebarHeight, point.y > bounds.minY + maxTitlebarHeight {
+                return nil
+            }
             let app = AXUIElementCreateApplication(visibleWindow.pid)
             _ = AXUIElementSetMessagingTimeout(app, 0.2)
-            let bounds = visibleWindow.frame
 
-            func matches(_ window: AXUIElement) -> (AXUIElement, CGRect)? {
-                guard let frame = usableFrame(window), frame.contains(point) else { return nil }
-                guard abs(bounds.minX - frame.minX) <= 8 && abs(bounds.minY - frame.minY) <= 8
-                    && abs(bounds.width - frame.width) <= 8 && abs(bounds.height - frame.height) <= 8 else { return nil }
-                return (window, frame)
+            var seen: [(AXUIElement, CGRect)] = []
+            func inspect(_ candidate: AXUIElement) -> (AXUIElement, CGRect)? {
+                _ = AXUIElementSetMessagingTimeout(candidate, 0.2)
+                guard let frame = usableFrame(candidate), frame.contains(point) else { return nil }
+                if abs(bounds.minX - frame.minX) <= 8 && abs(bounds.minY - frame.minY) <= 8
+                    && abs(bounds.width - frame.width) <= 8 && abs(bounds.height - frame.height) <= 8 {
+                    return (candidate, frame)
+                }
+                seen.append((candidate, frame))
+                return nil
             }
 
             for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-                if let candidate = element(app, attr), let matched = matches(candidate) {
+                if let candidate = element(app, attr), let matched = inspect(candidate) {
                     return matched
                 }
             }
             let reportedWindows: [AXUIElement] = attribute(app, kAXWindowsAttribute) ?? []
             for candidate in reportedWindows {
-                if let matched = matches(candidate) {
+                if let matched = inspect(candidate) {
                     return matched
                 }
             }
+            // Avoid falling through to AXUIElementCopyElementAtPosition (which wakes full
+            // Gecko/Chromium accessibility trees) when the app already reported a window at point.
+            if let best = seen.min(by: {
+                abs($0.1.width - bounds.width) + abs($0.1.height - bounds.height)
+                    < abs($1.1.width - bounds.width) + abs($1.1.height - bounds.height)
+            }) {
+                return best
+            }
+            if maxTitlebarHeight != nil { return nil }
+        } else if maxTitlebarHeight != nil {
+            return nil
         }
 
         var hit: AXUIElement?
         if AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
-           let hit, let window = enclosingWindow(hit), let frame = usableFrame(window), frame.contains(point) {
-            return (window, frame)
+           let hit, let window = enclosingWindow(hit) {
+            _ = AXUIElementSetMessagingTimeout(window, 0.2)
+            if let frame = usableFrame(window), frame.contains(point) {
+                return (window, frame)
+            }
         }
         return nil
     }
@@ -123,6 +145,22 @@ enum Windows {
     }
 
     private static func usableFrame(_ window: AXUIElement) -> CGRect? {
+        let keys = [kAXMinimizedAttribute, kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        var values: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(window, keys, [], &values) == .success,
+           let list = values as? [AnyObject], list.count == 3 {
+            if let minimized = list[0] as? Bool, minimized { return nil }
+            let rawPos = list[1] as CFTypeRef
+            let rawSize = list[2] as CFTypeRef
+            guard CFGetTypeID(rawPos) == AXValueGetTypeID(),
+                  CFGetTypeID(rawSize) == AXValueGetTypeID() else { return nil }
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            guard AXValueGetValue(rawPos as! AXValue, .cgPoint, &origin),
+                  AXValueGetValue(rawSize as! AXValue, .cgSize, &size) else { return nil }
+            let bounds = CGRect(origin: origin, size: size)
+            return bounds.isEmpty ? nil : bounds
+        }
         let minimized: Bool? = attribute(window, kAXMinimizedAttribute)
         guard minimized != true, let bounds = frame(window), !bounds.isEmpty else { return nil }
         return bounds

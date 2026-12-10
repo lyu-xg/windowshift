@@ -186,4 +186,22 @@ final class WindowShiftTests: XCTestCase {
         XCTAssertEqual(ScreenInfo.containing(CGPoint(x: 1600, y: 100), in: [primary, external])?.maxFPS, 60)
         XCTAssertEqual(ScreenInfo.best(for: CGRect(x: 1600, y: 100, width: 400, height: 300), in: [primary, external])?.maxFPS, 60)
     }
+
+    func testAdaptivePointerPacing() {
+        let base = 1.0 / 120.0
+        // Fast native app (< 4ms IPC) stays at native 120Hz cadence.
+        let fast = Controller.nextDeadline(start: 10.0, end: 10.0015, baseInterval: base, isResize: false)
+        XCTAssertEqual(fast, 10.0 + base, accuracy: 0.0001)
+
+        // Slow move IPC (20ms) gets a post-completion breathing gap (10ms) instead of 0ms starvation.
+        let slowMove = Controller.nextDeadline(start: 10.0, end: 10.020, baseInterval: base, isResize: false)
+        XCTAssertEqual(slowMove, 10.030, accuracy: 0.0001)
+
+        // Slow resize IPC (40ms) gets a wider post-completion gap (30ms, capped at 45ms).
+        let slowResize = Controller.nextDeadline(start: 10.0, end: 10.040, baseInterval: base, isResize: true)
+        XCTAssertEqual(slowResize, 10.070, accuracy: 0.0001)
+
+        let hugeResize = Controller.nextDeadline(start: 10.0, end: 10.120, baseInterval: base, isResize: true)
+        XCTAssertEqual(hugeResize, 10.165, accuracy: 0.0001)
+    }
 }
