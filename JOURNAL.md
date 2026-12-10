@@ -16,3 +16,9 @@
 
 - Installed the signed bundle in Applications and verified its login item in System Settings. Removed Rectangle and Swift Shift from Open at Login.
 - Diagnosed the first launch failure as an Accessibility grant tied to an earlier build signature. The user confirmed the installed build worked after reapproving it.
+
+## 2026-12-10 — v0.2.3
+
+- Released v0.2.3: adaptive pointer pacing (post-IPC cooldown when an AX call takes > 4 ms; move 6–24 ms, resize 12–45 ms) and titlebar-limited, batched AX hit-testing for slow apps (Gecko/Electron).
+- swift test 8/8 passed locally; Release workflow succeeded; CI on main succeeded. Cask SHA updated in repo and lyu-xg/homebrew-tap; local brew upgrade installed 0.2.3 and the app is running.
+- Not yet verified: interactive smoothness in Firefox/Zen on a live desktop.
