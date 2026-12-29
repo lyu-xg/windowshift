@@ -1,5 +1,5 @@
 cask "windowshift" do
-  version "0.2.3"
+  version "0.2.4"
   sha256 "18fc86a44aef211b145fa97aad69ed2bf9921b90538cdf59f1a6d219a2cc7cd3"
 
   url "https://github.com/lyu-xg/windowshift/releases/download/v#{version}/WindowShift-v#{version}-universal.zip"

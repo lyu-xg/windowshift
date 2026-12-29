@@ -204,4 +204,70 @@ final class WindowShiftTests: XCTestCase {
         let hugeResize = Controller.nextDeadline(start: 10.0, end: 10.120, baseInterval: base, isResize: true)
         XCTAssertEqual(hugeResize, 10.165, accuracy: 0.0001)
     }
+
+    func testHideChordConfigDefaultsDisableAndValidation() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ws-hide-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let cfgFile = tmp.appendingPathComponent("config.json")
+
+        let suiteName = "ws-hide-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: suiteName)!
+        defer { suite.removePersistentDomain(forName: suiteName) }
+
+        // Defaults fallback (no config file): defaults to opt+cmd, disableable and restorable.
+        let defaultsOnly = ConfigStore(fileURL: cfgFile, defaults: suite)
+        XCTAssertEqual(defaultsOnly.hideChord, .optionCommand)
+        defaultsOnly.hideChord = nil
+        XCTAssertNil(defaultsOnly.hideChord)
+        defaultsOnly.hideChord = .controlCommand
+        XCTAssertEqual(defaultsOnly.hideChord, .controlCommand)
+
+        // Omitting hideChord in config.json falls back to default (or defaults value if set); test with clean suite.
+        let cleanSuiteName = "ws-hide-clean-\(UUID().uuidString)"
+        let cleanSuite = UserDefaults(suiteName: cleanSuiteName)!
+        defer { cleanSuite.removePersistentDomain(forName: cleanSuiteName) }
+
+        try """
+        { "moveChord": "opt+cmd" }
+        """.data(using: .utf8)!.write(to: cfgFile)
+        let store = ConfigStore(fileURL: cfgFile, defaults: cleanSuite)
+        XCTAssertNil(store.lastError)
+        XCTAssertEqual(store.hideChord, .optionCommand)
+
+        // Explicit null disables hideChord and survives reload.
+        try """
+        { "moveChord": "opt+cmd", "hideChord": null }
+        """.data(using: .utf8)!.write(to: cfgFile)
+        XCTAssertTrue(store.loadIfPresent())
+        XCTAssertNil(store.lastError)
+        XCTAssertNil(store.hideChord)
+
+        // Explicit "none" also disables hideChord.
+        try """
+        { "moveChord": "opt+cmd", "hideChord": "none" }
+        """.data(using: .utf8)!.write(to: cfgFile)
+        _ = store.loadIfPresent()
+        XCTAssertNil(store.lastError)
+        XCTAssertNil(store.hideChord)
+
+        // Setting a chord writes through to JSON and reloads identically.
+        store.hideChord = .shiftCommand
+        let reloaded = ConfigStore(fileURL: cfgFile, defaults: cleanSuite)
+        XCTAssertEqual(reloaded.hideChord, .shiftCommand)
+
+        // Setting nil writes explicit null and reloads as disabled (not default opt+cmd).
+        store.hideChord = nil
+        let reloadedDisabled = ConfigStore(fileURL: cfgFile, defaults: cleanSuite)
+        XCTAssertNil(reloadedDisabled.hideChord)
+
+        // Invalid hideChord reports validation error and keeps previous value.
+        store.hideChord = .optionCommand
+        try """
+        { "moveChord": "opt+cmd", "hideChord": "bogus+cmd" }
+        """.data(using: .utf8)!.write(to: cfgFile)
+        XCTAssertFalse(store.loadIfPresent())
+        XCTAssertNotNil(store.lastError)
+        XCTAssertEqual(store.hideChord, .optionCommand)
+    }
 }

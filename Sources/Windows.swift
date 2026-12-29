@@ -218,6 +218,26 @@ enum Windows {
         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     }
 
+    static func hideablePID(at point: CGPoint, ignored: Set<String>) -> pid_t? {
+        guard let pid = visibleWindows().first(where: { $0.frame.contains(point) })?.pid else { return nil }
+        guard let app = NSRunningApplication(processIdentifier: pid),
+              app.activationPolicy == .regular else { return nil }
+        if let bundleID = app.bundleIdentifier, ignored.contains(bundleID) { return nil }
+        return pid
+    }
+
+    @discardableResult
+    static func hideApp(pid: pid_t) -> Bool {
+        guard pid != ProcessInfo.processInfo.processIdentifier else { return false }
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            if app.isHidden { return true }
+            if app.hide() { return true }
+        }
+        let axApp = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(axApp, 0.2)
+        return AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue) == .success
+    }
+
     static func size(_ window: AXUIElement) -> CGSize? {
         guard let s = axValue(window, kAXSizeAttribute) else { return nil }
         var size = CGSize.zero

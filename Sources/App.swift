@@ -222,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         addSubmenu(chordMenu(resize: false), title: "Move Window: \(controller.moveChord.rawValue)")
         addSubmenu(chordMenu(resize: true), title: "Resize Window: \(controller.resizeChord.rawValue)")
+        addSubmenu(hideChordMenu(), title: "Hide App (Right-Click): \(controller.hideChord?.rawValue ?? "Off")")
         add("Resize from Pointer Quadrant", #selector(toggleSmartResize)).state = controller.smartResize ? .on : .off
         add("Focus Window During Gesture", #selector(toggleFocus)).state = controller.focusWindow ? .on : .off
         add("Snap at Screen Edges", #selector(toggleSnapping)).state = controller.edgeSnapping ? .on : .off
@@ -237,7 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add("Launch at Login", #selector(toggleLogin)).state = SMAppService.mainApp.status == .enabled ? .on : .off
         }
         menu.addItem(.separator())
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.3"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.4"
         let versionItem = NSMenuItem(title: "WindowShift \(version)", action: nil, keyEquivalent: "")
         versionItem.isEnabled = false
         menu.addItem(versionItem)
@@ -253,6 +254,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.representedObject = chord.rawValue
             let current = resize ? controller.resizeChord : controller.moveChord
             item.state = current == chord ? .on : .off
+            submenu.addItem(item)
+        }
+        return submenu
+    }
+
+    private func hideChordMenu() -> NSMenu {
+        let submenu = NSMenu()
+        let disabled = NSMenuItem(title: "Disabled", action: #selector(chooseHideChord(_:)), keyEquivalent: "")
+        disabled.target = self
+        disabled.state = controller.hideChord == nil ? .on : .off
+        submenu.addItem(disabled)
+        submenu.addItem(.separator())
+        for chord in Chord.allCases {
+            let item = NSMenuItem(title: chord.rawValue, action: #selector(chooseHideChord(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = chord.rawValue
+            item.state = controller.hideChord == chord ? .on : .off
             submenu.addItem(item)
         }
         return submenu
@@ -280,6 +298,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             if chord == controller.resizeChord { controller.resizeChord = controller.moveChord }
             controller.moveChord = chord
+        }
+        settingsWindow?.reload()
+    }
+
+    @objc private func chooseHideChord(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let chord = Chord(rawValue: raw) {
+            controller.hideChord = chord
+        } else {
+            controller.hideChord = nil
         }
         settingsWindow?.reload()
     }

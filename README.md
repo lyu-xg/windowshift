@@ -41,6 +41,7 @@ A Homebrew Cask definition is also included in `Casks/windowshift.rb`, and pushi
 | --- | --- |
 | Move the window under the pointer | Hold **Control–Command** and move the mouse |
 | Resize the window under the pointer | Hold **Control–Shift–Command** and move the mouse |
+| Hide the app under the pointer | Hold **Option–Command** and right-click |
 | Left, right, top, or bottom half | **Control–Option** + arrow |
 | Upper-left, upper-right, lower-left, or lower-right quarter | **Control–Option** + U, I, J, or K |
 | Left, middle, or right third | **Control–Option** + 1, 2, or 3 |
@@ -61,6 +62,7 @@ Use **Settings…** (`⌘,`) from the menu bar to adjust chords, window gap, tog
 {
   "moveChord": "opt+cmd",
   "resizeChord": "shift+cmd",
+  "hideChord": "opt+cmd",
   "gapSize": 0,
   "hideMenubarIcon": false,
   "edgeSnapping": true,
@@ -85,6 +87,7 @@ Use **Settings…** (`⌘,`) from the menu bar to adjust chords, window gap, tog
 }
 ```
 
+- `hideChord`: modifier chord for right-clicking a window to hide its app (default `"opt+cmd"`; set to `null` or `"none"` to disable). Can share the same chord as `moveChord`.
 - `gapSize`: outer screen margin and spacing between adjacent panes (`0–100` px).
 - `hideMenubarIcon`: hides the menu-bar icon while active; reopen WindowShift from Spotlight or `/Applications` to open Settings (the icon automatically reappears if permissions are missing or `config.json` has an error).
 - `ignoredApps`: bundle IDs excluded from both mouse gestures and global shortcuts (hotkeys are temporarily unregistered while an excluded app is frontmost).

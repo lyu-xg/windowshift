@@ -32,6 +32,7 @@ final class Controller {
     private struct SettingsSnapshot {
         var moveFlags: CGEventFlags
         var resizeFlags: CGEventFlags
+        var hideFlags: CGEventFlags?
         var smartResize: Bool
         var focusWindow: Bool
         var snapToNearbyWindows: Bool
@@ -43,6 +44,7 @@ final class Controller {
         init(config: ConfigStore) {
             self.moveFlags = config.moveChord.flags
             self.resizeFlags = config.resizeChord.flags
+            self.hideFlags = config.hideChord?.flags
             self.smartResize = config.smartResize
             self.focusWindow = config.focusWindow
             self.snapToNearbyWindows = config.snapToNearbyWindows
@@ -57,6 +59,7 @@ final class Controller {
         let type: CGEventType
         let point: CGPoint
         let modifiers: CGEventFlags
+        var targetPID: pid_t? = nil
     }
 
     private struct Gesture {
@@ -96,6 +99,7 @@ final class Controller {
     private var workerActive = false
     private var modeIsActive = false
     private var dragIsActive = false
+    private var suppressingRightClick = false
     private var discreteQueue: [InputEvent] = []
     private var pendingPointer: InputEvent?
     private var tap: CFMachPort?
@@ -148,6 +152,10 @@ final class Controller {
     var resizeChord: Chord {
         get { config.resizeChord }
         set { config.resizeChord = newValue; refreshCachedPreferences() }
+    }
+    var hideChord: Chord? {
+        get { config.hideChord }
+        set { config.hideChord = newValue; refreshCachedPreferences() }
     }
     var smartResize: Bool {
         get { config.smartResize }
@@ -235,7 +243,11 @@ final class Controller {
 
         let thread = Thread { [self] in
             defer { exited.signal() }
-            let types: [CGEventType] = [.flagsChanged, .mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
+            let types: [CGEventType] = [
+                .flagsChanged, .mouseMoved,
+                .leftMouseDown, .leftMouseDragged, .leftMouseUp,
+                .rightMouseDown, .rightMouseDragged, .rightMouseUp
+            ]
             let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
             guard let createdTap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
@@ -243,11 +255,9 @@ final class Controller {
                 options: .defaultTap,
                 eventsOfInterest: mask,
                 callback: { _, type, event, info in
-                    if let info {
-                        let controller = Unmanaged<Controller>.fromOpaque(info).takeUnretainedValue()
-                        controller.receive(type, event: event)
-                    }
-                    return Unmanaged.passUnretained(event)
+                    guard let info else { return Unmanaged.passUnretained(event) }
+                    let controller = Unmanaged<Controller>.fromOpaque(info).takeUnretainedValue()
+                    return controller.receive(type, event: event) ? Unmanaged.passUnretained(event) : nil
                 },
                 userInfo: Unmanaged.passUnretained(self).toOpaque()
             ), let createdSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, createdTap, 0) else {
@@ -307,6 +317,7 @@ final class Controller {
         pendingPointer = nil
         modeIsActive = false
         dragIsActive = false
+        suppressingRightClick = false
         let runLoop = tapRunLoop
         let exited = tapExited
         tapExited = nil
@@ -320,11 +331,12 @@ final class Controller {
         workerQueue.async { [weak self] in self?.resetWorker() }
     }
 
-    private func receive(_ type: CGEventType, event: CGEvent) {
+    private func receive(_ type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             stateLock.lock()
             let activeTap = tap
             let active = running
+            suppressingRightClick = false
             stateLock.unlock()
             if active, let activeTap {
                 CGEvent.tapEnable(tap: activeTap, enable: true)
@@ -333,7 +345,7 @@ final class Controller {
                 let point = CGEvent(source: nil)?.location ?? event.location
                 enqueueDiscrete(InputEvent(type: .flagsChanged, point: point, modifiers: syncedFlags))
             }
-            return
+            return true
         }
 
         let modifiers = event.flags.intersection(Chord.modifiers)
@@ -345,18 +357,48 @@ final class Controller {
             let interested = running && (modeIsActive || !discreteQueue.isEmpty
                 || modifiers == settings.moveFlags || modifiers == settings.resizeFlags)
             stateLock.unlock()
-            guard interested else { return }
+            guard interested else { return true }
             let point = CGEvent(source: nil)?.location ?? event.location
             enqueueDiscrete(InputEvent(type: .flagsChanged, point: point, modifiers: modifiers))
         case .leftMouseDown, .leftMouseUp:
             stateLock.lock()
             let interested = running && (dragIsActive || modeIsActive || settings.edgeSnapping || !discreteQueue.isEmpty)
             stateLock.unlock()
-            guard interested else { return }
+            guard interested else { return true }
             enqueueDiscrete(InputEvent(type: type, point: event.location, modifiers: modifiers))
+        case .rightMouseDown:
+            stateLock.lock()
+            let active = running
+            let dragging = dragIsActive
+            let hideFlags = settings.hideFlags
+            let ignored = settings.ignoredGestureApps
+            stateLock.unlock()
+            guard active, !dragging, let hideFlags, modifiers == hideFlags,
+                  let pid = Windows.hideablePID(at: event.location, ignored: ignored) else { return true }
+            stateLock.lock()
+            guard running else {
+                stateLock.unlock()
+                return true
+            }
+            suppressingRightClick = true
+            stateLock.unlock()
+            enqueueDiscrete(InputEvent(type: .rightMouseDown, point: event.location, modifiers: modifiers, targetPID: pid))
+            return false
+        case .rightMouseDragged:
+            stateLock.lock()
+            let suppress = suppressingRightClick
+            stateLock.unlock()
+            return !suppress
+        case .rightMouseUp:
+            stateLock.lock()
+            let suppress = suppressingRightClick
+            suppressingRightClick = false
+            stateLock.unlock()
+            return !suppress
         default:
             break
         }
+        return true
     }
 
     private func enqueuePointer(_ event: InputEvent) {
@@ -522,6 +564,20 @@ final class Controller {
                            settings: settings, screens: screens)
             }
             resetWorker()
+        case .rightMouseDown:
+            guard let pid = event.targetPID else { return }
+            if let active = gesture {
+                if active.mode == .move,
+                   hypot(active.lastOrigin.x - active.frame.origin.x,
+                         active.lastOrigin.y - active.frame.origin.y) <= 12,
+                   active.lastOrigin != active.frame.origin {
+                    Windows.move(active.window, to: active.frame.origin)
+                }
+                endGesture()
+            }
+            hidePreview()
+            anchor = nil
+            Windows.hideApp(pid: pid)
         default:
             break
         }

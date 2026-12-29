@@ -8,6 +8,7 @@ final class SettingsWindowController: NSWindowController {
     private let onPreferencesChanged: () -> Void
     private var movePopup = NSPopUpButton()
     private var resizePopup = NSPopUpButton()
+    private var hidePopup = NSPopUpButton()
     private var gapField = NSTextField()
     private var gapStepper = NSStepper()
     private var edgeCheck = NSButton(checkboxWithTitle: "Snap at Screen Edges", target: nil, action: nil)
@@ -26,7 +27,7 @@ final class SettingsWindowController: NSWindowController {
         self.onRecordingChanged = onRecordingChanged
         self.onPreferencesChanged = onPreferencesChanged
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 590),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 620),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -51,6 +52,11 @@ final class SettingsWindowController: NSWindowController {
     func reload() {
         movePopup.selectItem(withTitle: "\(config.moveChord.rawValue)  (\(config.moveChord.configName))")
         resizePopup.selectItem(withTitle: "\(config.resizeChord.rawValue)  (\(config.resizeChord.configName))")
+        if let hide = config.hideChord {
+            hidePopup.selectItem(withTitle: "\(hide.rawValue)  (\(hide.configName))")
+        } else {
+            hidePopup.selectItem(withTitle: "Disabled")
+        }
         let gap = Int(config.gapSize.rounded())
         gapField.stringValue = "\(gap)"
         gapStepper.integerValue = gap
@@ -103,6 +109,9 @@ final class SettingsWindowController: NSWindowController {
         resizePopup.addItems(withTitles: chordTitles)
         resizePopup.target = self
         resizePopup.action = #selector(resizeChordChanged)
+        hidePopup.addItems(withTitles: ["Disabled"] + chordTitles)
+        hidePopup.target = self
+        hidePopup.action = #selector(hideChordChanged)
 
         gapField.controlSize = .regular
         gapField.alignment = .right
@@ -125,6 +134,7 @@ final class SettingsWindowController: NSWindowController {
         let grid = NSGridView(views: [
             [NSTextField(labelWithString: "Move Window:"), movePopup],
             [NSTextField(labelWithString: "Resize Window:"), resizePopup],
+            [NSTextField(labelWithString: "Hide App (Right-Click):"), hidePopup],
             [NSTextField(labelWithString: "Window Gap:"), gapRow]
         ])
         grid.column(at: 0).xPlacement = .trailing
@@ -207,7 +217,7 @@ final class SettingsWindowController: NSWindowController {
 
         let openButton = NSButton(title: "Open config.json…", target: self, action: #selector(openConfig))
         openButton.bezelStyle = .rounded
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.3"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.4"
         let versionLabel = NSTextField(labelWithString: "WindowShift \(version)")
         versionLabel.textColor = .secondaryLabelColor
         versionLabel.font = .systemFont(ofSize: 11)
@@ -238,6 +248,17 @@ final class SettingsWindowController: NSWindowController {
         let chord = Chord.allCases[index]
         if chord == config.moveChord { config.moveChord = config.resizeChord }
         config.resizeChord = chord
+        onPreferencesChanged()
+        reload()
+    }
+
+    @objc private func hideChordChanged() {
+        let index = hidePopup.indexOfSelectedItem
+        if index == 0 {
+            config.hideChord = nil
+        } else if index > 0, index - 1 < Chord.allCases.count {
+            config.hideChord = Chord.allCases[index - 1]
+        }
         onPreferencesChanged()
         reload()
     }

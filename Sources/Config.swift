@@ -2,9 +2,15 @@ import AppKit
 import Carbon
 import Foundation
 
+enum OptionalSetting<Value: Codable & Equatable>: Equatable {
+    case value(Value)
+    case disabled
+}
+
 struct ConfigFile: Codable, Equatable {
     var moveChord: String?
     var resizeChord: String?
+    var hideChord: OptionalSetting<String>?
     var gapSize: Double?
     var resizeStep: Double?
     var hideMenubarIcon: Bool?
@@ -16,6 +22,99 @@ struct ConfigFile: Codable, Equatable {
     var ignoredGestureApps: [String]?
     var ignoredShortcutApps: [String]?
     var shortcuts: [String: String?]?
+
+    init(
+        moveChord: String? = nil,
+        resizeChord: String? = nil,
+        hideChord: OptionalSetting<String>? = nil,
+        gapSize: Double? = nil,
+        resizeStep: Double? = nil,
+        hideMenubarIcon: Bool? = nil,
+        edgeSnapping: Bool? = nil,
+        smartResize: Bool? = nil,
+        focusWindow: Bool? = nil,
+        snapToNearbyWindows: Bool? = nil,
+        ignoredApps: [String]? = nil,
+        ignoredGestureApps: [String]? = nil,
+        ignoredShortcutApps: [String]? = nil,
+        shortcuts: [String: String?]? = nil
+    ) {
+        self.moveChord = moveChord
+        self.resizeChord = resizeChord
+        self.hideChord = hideChord
+        self.gapSize = gapSize
+        self.resizeStep = resizeStep
+        self.hideMenubarIcon = hideMenubarIcon
+        self.edgeSnapping = edgeSnapping
+        self.smartResize = smartResize
+        self.focusWindow = focusWindow
+        self.snapToNearbyWindows = snapToNearbyWindows
+        self.ignoredApps = ignoredApps
+        self.ignoredGestureApps = ignoredGestureApps
+        self.ignoredShortcutApps = ignoredShortcutApps
+        self.shortcuts = shortcuts
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case moveChord, resizeChord, hideChord, gapSize, resizeStep
+        case hideMenubarIcon, edgeSnapping, smartResize, focusWindow, snapToNearbyWindows
+        case ignoredApps, ignoredGestureApps, ignoredShortcutApps, shortcuts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        moveChord = try c.decodeIfPresent(String.self, forKey: .moveChord)
+        resizeChord = try c.decodeIfPresent(String.self, forKey: .resizeChord)
+        if c.contains(.hideChord) {
+            if try c.decodeNil(forKey: .hideChord) {
+                hideChord = .disabled
+            } else {
+                let raw = try c.decode(String.self, forKey: .hideChord)
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if trimmed.isEmpty || trimmed == "none" || trimmed == "off" || trimmed == "disabled" {
+                    hideChord = .disabled
+                } else {
+                    hideChord = .value(raw)
+                }
+            }
+        } else {
+            hideChord = nil
+        }
+        gapSize = try c.decodeIfPresent(Double.self, forKey: .gapSize)
+        resizeStep = try c.decodeIfPresent(Double.self, forKey: .resizeStep)
+        hideMenubarIcon = try c.decodeIfPresent(Bool.self, forKey: .hideMenubarIcon)
+        edgeSnapping = try c.decodeIfPresent(Bool.self, forKey: .edgeSnapping)
+        smartResize = try c.decodeIfPresent(Bool.self, forKey: .smartResize)
+        focusWindow = try c.decodeIfPresent(Bool.self, forKey: .focusWindow)
+        snapToNearbyWindows = try c.decodeIfPresent(Bool.self, forKey: .snapToNearbyWindows)
+        ignoredApps = try c.decodeIfPresent([String].self, forKey: .ignoredApps)
+        ignoredGestureApps = try c.decodeIfPresent([String].self, forKey: .ignoredGestureApps)
+        ignoredShortcutApps = try c.decodeIfPresent([String].self, forKey: .ignoredShortcutApps)
+        shortcuts = try c.decodeIfPresent([String: String?].self, forKey: .shortcuts)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(moveChord, forKey: .moveChord)
+        try c.encodeIfPresent(resizeChord, forKey: .resizeChord)
+        if let hideChord {
+            switch hideChord {
+            case .value(let raw): try c.encode(raw, forKey: .hideChord)
+            case .disabled: try c.encodeNil(forKey: .hideChord)
+            }
+        }
+        try c.encodeIfPresent(gapSize, forKey: .gapSize)
+        try c.encodeIfPresent(resizeStep, forKey: .resizeStep)
+        try c.encodeIfPresent(hideMenubarIcon, forKey: .hideMenubarIcon)
+        try c.encodeIfPresent(edgeSnapping, forKey: .edgeSnapping)
+        try c.encodeIfPresent(smartResize, forKey: .smartResize)
+        try c.encodeIfPresent(focusWindow, forKey: .focusWindow)
+        try c.encodeIfPresent(snapToNearbyWindows, forKey: .snapToNearbyWindows)
+        try c.encodeIfPresent(ignoredApps, forKey: .ignoredApps)
+        try c.encodeIfPresent(ignoredGestureApps, forKey: .ignoredGestureApps)
+        try c.encodeIfPresent(ignoredShortcutApps, forKey: .ignoredShortcutApps)
+        try c.encodeIfPresent(shortcuts, forKey: .shortcuts)
+    }
 }
 
 final class ConfigStore {
@@ -70,6 +169,26 @@ final class ConfigStore {
         set {
             defaults.set(newValue.rawValue, forKey: "resizeChord")
             updateFile { $0.resizeChord = newValue.configName }
+        }
+    }
+
+    var hideChord: Chord? {
+        get {
+            if let configured = file?.hideChord {
+                switch configured {
+                case .disabled: return nil
+                case .value(let raw): return Chord.parse(raw) ?? .optionCommand
+                }
+            }
+            if let stored = defaults.string(forKey: "hideChord") {
+                if stored.isEmpty { return nil }
+                return Chord(rawValue: stored) ?? .optionCommand
+            }
+            return .optionCommand
+        }
+        set {
+            defaults.set(newValue?.rawValue ?? "", forKey: "hideChord")
+            updateFile { $0.hideChord = newValue.map { .value($0.configName) } ?? .disabled }
         }
     }
 
@@ -215,6 +334,7 @@ final class ConfigStore {
         return ConfigFile(
             moveChord: moveChord.configName,
             resizeChord: resizeChord.configName,
+            hideChord: hideChord.map { .value($0.configName) } ?? .disabled,
             gapSize: Double(gapSize),
             resizeStep: Double(resizeStep),
             hideMenubarIcon: hideMenubarIcon ? true : nil,
@@ -332,6 +452,9 @@ final class ConfigStore {
         }
         if let resize = config.resizeChord, Chord.parse(resize) == nil {
             return "Invalid resizeChord: \(resize)"
+        }
+        if case .value(let hide) = config.hideChord, Chord.parse(hide) == nil {
+            return "Invalid hideChord: \(hide)"
         }
         if let shortcuts = config.shortcuts {
             let validKeys = Set(Layout.allCases.flatMap(\.configKeys))
