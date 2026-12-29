@@ -1,6 +1,8 @@
 # WindowShift
 
-WindowShift combines modifier-held mouse movement and resizing with keyboard layouts and screen-edge snapping in one lightweight macOS menu-bar app (~1 MB universal binary, ~14 MB RAM, 0% idle CPU, zero dependencies). It runs on macOS 13 (Ventura) or later and is Developer ID–signed and notarized.
+WindowShift combines modifier-held mouse movement and resizing with keyboard layouts, screen-edge snapping, and right-click app hiding in one lightweight macOS menu-bar app (~1 MB universal binary, ~14 MB RAM, 0% idle CPU, zero dependencies). It runs on macOS 13 (Ventura) or later and is Developer ID–signed and notarized.
+
+**[Website & Download](https://lyu-xg.github.io/windowshift/)**
 
 ![WindowShift Demo](docs/demo.gif)
 
