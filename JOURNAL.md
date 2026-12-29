@@ -23,8 +23,8 @@
 - swift test 8/8 passed locally; Release workflow succeeded; CI on main succeeded. Cask SHA updated in repo and lyu-xg/homebrew-tap; local brew upgrade installed 0.2.3 and the app is running.
 - Not yet verified: interactive smoothness in Firefox/Zen on a live desktop.
 
-## 2026-12-29 — Right-click hide app (`hideChord`)
+## 2026-12-29 — v0.2.4 (Right-click hide app)
 
 - Added configurable `hideChord` (default `opt+cmd`, disableable via `null`/`"none"` in `config.json`, Settings window, or menu bar) to hide the regular app under the pointer on right-click (equivalent to `⌘H`), honoring `ignoredApps` / `ignoredGestureApps` and suppressing the right-click event pair (`rightMouseDown`/`rightMouseDragged`/`rightMouseUp`).
 - When `hideChord` shares a chord with `moveChord`, right-clicking disarms the active move gesture (restoring tiny `<= 12` pt click-jitter movement and `AXEnhancedUserInterface`) so subsequent pointer movement while holding the chord does not drag the window underneath.
-- Verified: `swift test` 9/9 passed; Developer ID signed build compiled cleanly with `-warnings-as-errors` and installed to `/Applications/WindowShift.app`. Live right-click interaction still needs manual confirmation on desktop.
+- Verified: `swift test` 9/9 passed; Release workflow (`52558256210`) succeeded (universal build, Developer ID signed, notarized & stapled, GitHub Release `v0.2.4` published). Updated `Casks/windowshift.rb` SHA256 (`4a0f8692…`) in repo and `lyu-xg/homebrew-tap`, and upgraded local Homebrew cask to `0.2.4`.
